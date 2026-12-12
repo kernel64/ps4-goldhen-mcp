@@ -148,6 +148,10 @@ then runs the real blob on Linux (WSL on Windows) against fake system functions.
 | `PS4_OWNER` | project folder | name other sessions see when you hold the console |
 | `PS4_CAPTURE_VIDEO` / `PS4_CAPTURE_AUDIO` | auto | capture device names (DirectShow) |
 | `PS4_CAPTURE_SIZE` / `PS4_CAPTURE_FPS` / `PS4_CAPTURE_DIR` | 1920x1080 / 30 / `~/ps4-captures` | |
+| `PS4_CAPTURE_SHARED` | `1` | `0` = every capture opens the card itself |
+| `PS4_CAPTURE_PORT` | `8360` | port of the shared stream (same as the Xbox server, on purpose) |
+| `PS4_CAPTURE_BROKER_IDLE` | `600` | the stream stops after this many seconds without a client |
+| `PS4_CAPTURE_ENCODER` | `auto` | `nvenc` or `x264` to force one |
 
 ## Several sessions, one console
 
@@ -161,7 +165,31 @@ so the server holding it relays the lines to the other sessions and to `ps4 log`
 when it stops, the next one takes the console over. A plain `curl` or telnet on port 3232 still blocks
 everyone.
 
-The capture card is exclusive too: if OBS or the Xbox server has it open, captures fail with "in use".
+## Watching the console while the agents capture
+
+A capture card can only be opened by one program at a time, so a small background process owns it and
+shares it, as in the Xbox server: the first capture starts it, every session uses it, and it stops by
+itself after 10 minutes without anyone. It republishes the card as a local stream, and photos and
+bursts get the card's own frames from it, untouched and instantly. It speaks the same protocol on the
+same port (8360) as the Xbox server's: whichever server starts first owns the card and the other reads
+its stream, so PS4 and Xbox sessions can capture at the same time. If the stream on that port comes
+from another card (`PS4_CAPTURE_VIDEO` set to a second card), captures say so instead of showing the
+wrong console: give the PS4 its own `PS4_CAPTURE_PORT`.
+
+```powershell
+uv run ps4 capture serve        # starts it if needed, keeps it running until `ps4 capture stop`
+```
+
+In OBS, add a **Media Source**, uncheck "Local File", and put `http://127.0.0.1:8360/hdmi.ts` as the
+input with `mpegts` as the input format (`/xbox.ts` when the Xbox server started the stream: `serve`
+prints the right one; both work on the PS4 server's stream). VLC opens the same address, and
+`http://127.0.0.1:8360/` shows the picture in a browser. On Windows, `scripts\watch-vlc.bat` does all of
+it. Don't add the card itself ("USB Video") as a source in OBS: that grabs it for OBS alone, and
+captures fail with "in use".
+
+The stream is H.264 + AAC (NVENC when there is a GPU for it, else libx264) with a keyframe every
+second; recordings copy it without re-encoding. If the stream can't start (port taken), captures open
+the card directly.
 
 ## Debugger events
 

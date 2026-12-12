@@ -8,7 +8,7 @@ import sys
 import time
 from pathlib import Path
 
-from . import apps as apps_mod, capture as capture_mod, crash as crash_mod, deploy as deploy_mod, payload as payload_mod
+from . import apps as apps_mod, broker, capture as capture_mod, crash as crash_mod, deploy as deploy_mod, payload as payload_mod
 from .agent import Agent
 from .config import Config
 from .ftp import Ps4Ftp, port_open
@@ -56,7 +56,8 @@ def main(argv: list[str] | None = None) -> int:
     sub.add_parser("reboot")
     sub.add_parser("lock-status")
     p = sub.add_parser("unlock"); p.add_argument("--force", action="store_true")
-    p = sub.add_parser("capture"); p.add_argument("what", choices=["devices", "photo", "burst", "video"]); p.add_argument("arg", nargs="?"); p.add_argument("--interval-ms", type=int, default=250)
+    p = sub.add_parser("capture"); p.add_argument("what", choices=["devices", "photo", "burst", "video", "serve", "stop"]); p.add_argument("arg", nargs="?"); p.add_argument("--interval-ms", type=int, default=250)
+    p.add_argument("--idle", type=float, default=0, help="serve: stop after this many seconds without a client (0 = never)")
     a = ap.parse_args(argv)
 
     if a.cmd == "symbolize":
@@ -67,7 +68,23 @@ def main(argv: list[str] | None = None) -> int:
     if a.cmd == "capture":
         card = capture_mod.CaptureCard.from_env()
         if a.what == "devices":
-            _print(card.devices())
+            _print({**card.devices(), "output_dir": str(card.out_dir), **card.status()})
+        elif a.what == "serve":
+            card.shared = True
+            port = card._shared_port(idle=a.idle)
+            if not port:
+                print(f"error: the shared stream could not start: {card.broker_error}", file=sys.stderr)
+                return 1
+            broker.set_idle(port, a.idle)  # also when it was already running (started by an agent)
+            h = broker.health(port) or {}
+            url = broker.stream_url(port, h)
+            print(f"Shared stream running (encoder {h.get('encoder')}, idle timeout {a.idle:g} s, 0 = never).")
+            print(f"  OBS:     Media Source, uncheck 'Local File', Input = {url}, Input Format = mpegts")
+            print(f"  VLC:     Media > Open Network Stream > {url}")
+            print(f"  Browser: {broker.base_url(port)}/  (picture only)")
+            print("Agents (PS4 and Xbox 360 servers) keep capturing through it. `ps4 capture stop` frees the card.")
+        elif a.what == "stop":
+            print("stopped" if broker.stop(card.port) else "the shared stream wasn't running")
         elif a.what == "photo":
             _print(card.photo(a.arg))
         elif a.what == "burst":

@@ -7,8 +7,11 @@ ffmpeg comes from (in order) PS4_FFMPEG, `ffmpeg` on PATH, or the binary bundled
 imageio-ffmpeg package. Devices are auto-detected (webcams and virtual cameras are skipped) or set with
 PS4_CAPTURE_VIDEO / PS4_CAPTURE_AUDIO ("none" = no sound).
 
-A capture card can only be opened by one program at a time: while a recording runs, `photo()` returns
-the recording's latest frame instead of opening the card again.
+A capture card can only be opened by one program at a time. With shared=True (the server's default,
+PS4_CAPTURE_SHARED) every capture goes through the broker (broker.py), which owns the card and
+streams it to all sessions and to the user's OBS/VLC. The Xbox 360 server (xbox360-mcp) speaks the
+same protocol on the same port: when it already owns the card, captures read its stream. Without it (or if the broker can't start), each
+capture opens the card itself, and while a recording runs `photo()` returns its latest frame.
 """
 
 from __future__ import annotations
@@ -21,6 +24,8 @@ import threading
 import time
 from dataclasses import dataclass, field
 from pathlib import Path
+
+from . import broker
 
 WARMUP_FRAMES = 10  # the first MJPEG frames after opening the card are corrupt or black
 MAX_BURST = 120
@@ -49,14 +54,69 @@ def ffmpeg_exe() -> str:
         raise CaptureError("ffmpeg not found: install imageio-ffmpeg or set PS4_FFMPEG") from e
 
 
-def _run(args: list[str], timeout: float) -> subprocess.CompletedProcess:
+_JOB = None
+_JOB_LOCK = threading.Lock()
+
+
+def kill_with_us(proc: subprocess.Popen) -> None:
+    """Make Windows kill `proc` when this process ends, however it ends (Claude Code crash, kill).
+    Otherwise an orphaned ffmpeg keeps the capture card open and every later capture fails."""
+    if os.name != "nt":
+        return
+    global _JOB
     try:
-        return subprocess.run(
-            [ffmpeg_exe(), "-hide_banner", *args], capture_output=True, timeout=timeout,
-            stdin=subprocess.DEVNULL, creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
-        )
+        import ctypes
+        from ctypes import wintypes
+
+        k32 = ctypes.WinDLL("kernel32", use_last_error=True)
+        with _JOB_LOCK:
+            if _JOB is None:
+                class Basic(ctypes.Structure):
+                    _fields_ = [
+                        ("PerProcessUserTimeLimit", ctypes.c_int64), ("PerJobUserTimeLimit", ctypes.c_int64),
+                        ("LimitFlags", wintypes.DWORD), ("MinimumWorkingSetSize", ctypes.c_size_t),
+                        ("MaximumWorkingSetSize", ctypes.c_size_t), ("ActiveProcessLimit", wintypes.DWORD),
+                        ("Affinity", ctypes.c_size_t), ("PriorityClass", wintypes.DWORD),
+                        ("SchedulingClass", wintypes.DWORD),
+                    ]
+
+                class Extended(ctypes.Structure):
+                    _fields_ = [
+                        ("BasicLimitInformation", Basic), ("IoInfo", ctypes.c_uint64 * 6),
+                        ("ProcessMemoryLimit", ctypes.c_size_t), ("JobMemoryLimit", ctypes.c_size_t),
+                        ("PeakProcessMemoryUsed", ctypes.c_size_t), ("PeakJobMemoryUsed", ctypes.c_size_t),
+                    ]
+
+                k32.CreateJobObjectW.restype = wintypes.HANDLE
+                k32.SetInformationJobObject.argtypes = (wintypes.HANDLE, ctypes.c_int, ctypes.c_void_p, wintypes.DWORD)
+                job = k32.CreateJobObjectW(None, None)
+                info = Extended()
+                info.BasicLimitInformation.LimitFlags = 0x2000  # JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE
+                k32.SetInformationJobObject(job, 9, ctypes.byref(info), ctypes.sizeof(info))  # ExtendedLimitInformation
+                _JOB = job  # never closed: the handle goes away with this process, which kills the job
+        k32.AssignProcessToJobObject.argtypes = (wintypes.HANDLE, wintypes.HANDLE)
+        k32.AssignProcessToJobObject(_JOB, int(proc._handle))
+    except Exception:
+        pass  # best effort: atexit still stops a recording on a normal exit
+
+
+def _popen(args: list[str], **kw) -> subprocess.Popen:
+    proc = subprocess.Popen(
+        [ffmpeg_exe(), "-hide_banner", *args], creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0), **kw
+    )
+    kill_with_us(proc)
+    return proc
+
+
+def _run(args: list[str], timeout: float) -> subprocess.CompletedProcess:
+    proc = _popen(args, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+    try:
+        out, err = proc.communicate(timeout=timeout)
     except subprocess.TimeoutExpired as e:
+        proc.kill()
+        proc.communicate()
         raise CaptureError(f"ffmpeg did not finish within {timeout:.0f} s (no signal on the HDMI input?)") from e
+    return subprocess.CompletedProcess(proc.args, proc.returncode, out, err)
 
 
 def _errors(stderr: bytes) -> str:
@@ -71,14 +131,16 @@ def check_ffmpeg_error(stderr: bytes, device: str | None = None) -> None:
     if "Could not run graph" in text or "already in use" in text:
         raise CaptureBusy(
             f"capture card {device or ''} is in use by another program or Claude session "
-            "(a ps4_capture_record or xbox_capture_record in progress elsewhere, OBS...). Retry when it's free."
+            "(an xbox360-mcp capture started without the shared stream, OBS...). Retry when it's free."
         )
     if "Could not find" in text and "device" in text:
         raise CaptureError(f"capture device {device!r} not found (unplugged?). {text}")
     raise CaptureError(f"ffmpeg failed: {text or 'no output'}")
 
 
+# ---------------------------------------------------------------------------
 # Devices
+# ---------------------------------------------------------------------------
 def parse_dshow_devices(stderr: str) -> dict[str, list[str]]:
     """Parse `ffmpeg -list_devices true -f dshow -i dummy` output (old and new formats)."""
     out: dict[str, list[str]] = {"video": [], "audio": []}
@@ -123,7 +185,9 @@ def pick_audio(names: list[str]) -> str | None:
     return cands[0] if len(cands) == 1 else None
 
 
+# ---------------------------------------------------------------------------
 # Capture card
+# ---------------------------------------------------------------------------
 @dataclass
 class Recording:
     path: Path
@@ -154,9 +218,14 @@ class CaptureCard:
         out_dir: str | Path | None = None,
         source: list[str] | None = None,
         audio_source: list[str] | None = None,
+        shared: bool = False,
+        port: int = broker.DEFAULT_PORT,
+        broker_idle: float = 600,
     ):
         """`source` / `audio_source` replace the DirectShow devices with any ffmpeg input arguments
-        (without -i's value split off, e.g. ["-f", "lavfi", "-i", "testsrc2"]); tests use them."""
+        (without -i's value split off, e.g. ["-f", "lavfi", "-i", "testsrc2"]); tests use them.
+        shared=True goes through the broker (see broker.py): the card is opened once for every
+        session and viewer; if the broker can't start, captures open the card directly."""
         self._video = video
         self._audio = audio  # None = auto, "" = no sound
         self.size = size
@@ -164,6 +233,10 @@ class CaptureCard:
         self.out_dir = Path(out_dir or Path.home() / "ps4-captures")
         self.source = source
         self.audio_source = audio_source
+        self.shared = shared
+        self.port = port
+        self.broker_idle = broker_idle
+        self.broker_error: str | None = None
         self.recording: Recording | None = None
         self._lock = threading.Lock()
 
@@ -176,8 +249,44 @@ class CaptureCard:
             size=os.environ.get("PS4_CAPTURE_SIZE", "1920x1080"),
             fps=int(os.environ.get("PS4_CAPTURE_FPS", "30")),
             out_dir=os.environ.get("PS4_CAPTURE_DIR") or None,
+            shared=os.environ.get("PS4_CAPTURE_SHARED", "1").lower() not in ("0", "false", "no", "off"),
+            port=int(os.environ.get("PS4_CAPTURE_PORT", str(broker.DEFAULT_PORT))),
+            broker_idle=float(os.environ.get("PS4_CAPTURE_BROKER_IDLE", "600")),
         )
 
+    # -- shared broker -----------------------------------------------------------
+    def broker_spec(self) -> dict:
+        inputs, audio_map = self._input(audio=True)
+        dev = self.devices()
+        return {
+            "input": inputs, "audio_map": audio_map, "mjpeg": self.source is None, "fps": self.fps,
+            "video": dev["video"], "audio": dev["audio"], "warmup": WARMUP_FRAMES if self.source is None else 0,
+        }
+
+    def _shared_port(self, *, idle: float | None = None) -> int | None:
+        """Port of the running (or just started) broker, None to open the card directly."""
+        if not self.shared:
+            return None
+        try:
+            h = broker.ensure_broker(self.broker_spec(), self.port, idle=self.broker_idle if idle is None else idle)
+        except RuntimeError as e:
+            if "in use" in str(e):
+                raise CaptureBusy(str(e)) from None  # opening the card directly would fail the same way
+            self.broker_error = str(e)
+            return None
+        mine, theirs = self.devices()["video"], h.get("video")
+        if self.source is None and theirs and theirs != mine:
+            # another server's broker on this port, serving another card: never show the wrong console
+            raise CaptureError(f"the stream on port {self.port} comes from {theirs!r}, not {mine!r}: "
+                               "set PS4_CAPTURE_PORT to another port (or PS4_CAPTURE_VIDEO)")
+        self.broker_error = None
+        return self.port
+
+    def stream_url(self) -> str:
+        """URL of the shared stream (/hdmi.ts, or /xbox.ts when the Xbox server started it)."""
+        return broker.stream_url(self.port)
+
+    # -- devices ---------------------------------------------------------------
     def devices(self) -> dict:
         """Selected video/audio devices (auto-detected once, then cached)."""
         if self.source is None and (self._video is None or self._audio is None):
@@ -215,10 +324,21 @@ class CaptureCard:
         if self.recording and self.recording.running:
             raise CaptureBusy("a recording is running in this session: stop it first (ps4_capture_record stop)")
 
+    # -- photo / burst -----------------------------------------------------------
     def photo(self, path: str | Path | None = None) -> dict:
-        """One frame as PNG. During a recording, returns the recording's latest frame (≤0.5 s old)."""
+        """One frame as PNG. Shared: the broker's newest frame, at once. Direct: opens the card
+        (~1.5 s); during a recording, returns the recording's latest frame (≤0.5 s old)."""
         out = Path(path) if path else self._new_path("photo", ".png")
         out.parent.mkdir(parents=True, exist_ok=True)
+        port = self._shared_port()
+        if port:
+            import io
+
+            from PIL import Image
+
+            seq, when, jpeg = broker.latest_frame(port)
+            Image.open(io.BytesIO(jpeg)).save(out)
+            return {"path": str(out), "via": "shared stream", "frame_age_s": round(time.time() - when, 2)}
         rec = self.recording
         if rec and rec.running:
             if not rec.latest.exists():
@@ -239,10 +359,13 @@ class CaptureCard:
 
     def burst(self, count: int = 8, interval: float = 0.25, out_dir: str | Path | None = None) -> dict:
         """`count` frames `interval` seconds apart (0 = every frame the card delivers), as JPEG files."""
-        self._check_free()
         count = max(1, min(int(count), MAX_BURST))
         folder = Path(out_dir) if out_dir else self._new_path("burst", "")
         folder.mkdir(parents=True, exist_ok=True)
+        port = self._shared_port()
+        if port:
+            return self._shared_burst(port, count, interval, folder)
+        self._check_free()
         vf = f"select=gte(n\\,{WARMUP_FRAMES})"
         if interval > 0:
             vf += f",fps=1/{interval:g}"
@@ -257,6 +380,33 @@ class CaptureCard:
             check_ffmpeg_error(r.stderr, self._video)
         step = interval if interval > 0 else 1 / self.fps
         return {"dir": str(folder), "frames": [str(f) for f in frames], "times": [round(i * step, 3) for i in range(len(frames))]}
+
+    @staticmethod
+    def _shared_burst(port: int, count: int, interval: float, folder: Path) -> dict:
+        """The card's own JPEG frames, untouched. interval 0 = consecutive frames."""
+        frames, times, seq, first, start = [], [], None, None, time.time()
+        for i in range(count):
+            if interval > 0 and i:
+                time.sleep(max(0.0, start + i * interval - time.time()))
+            seq, when, jpeg = broker.latest_frame(port, after=seq, newest=interval > 0)
+            first = when if first is None else first
+            f = folder / f"frame_{i + 1:03d}.jpg"
+            f.write_bytes(jpeg)
+            frames.append(str(f))
+            times.append(round(when - first, 3))
+        return {"dir": str(folder), "frames": frames, "times": times, "via": "shared stream"}
+
+    # -- video -------------------------------------------------------------------
+    def _shared_record_args(self, port: int, path: Path, seconds: float, audio: bool) -> tuple[list[str], bool]:
+        """Copy the broker's H.264 + AAC stream: no re-encoding, any number at once. The clip starts
+        at the stream's next keyframe (at most 1 s)."""
+        has_audio = audio and bool(self.broker_spec()["audio_map"])
+        args = ["-t", f"{seconds:g}", "-i", broker.stream_url(port), "-map", "0:v"]
+        # AAC in MPEG-TS has ADTS headers that MP4 doesn't accept: without the filter the mux fails
+        # and the file is never finalised
+        args += ["-map", "0:a?", "-bsf:a", "aac_adtstoasc"] if has_audio else []
+        args += ["-c", "copy", "-movflags", "+frag_keyframe+empty_moov", "-y", str(path)]
+        return args, has_audio
 
     def _record_args(self, path: Path, audio: bool, seconds: float, latest: Path | None) -> tuple[list[str], bool]:
         inputs, audio_map = self._input(audio, seconds)
@@ -274,10 +424,14 @@ class CaptureCard:
 
     def record(self, seconds: float, path: str | Path | None = None, *, audio: bool = True) -> dict:
         """Record a clip and wait for it (MP4, H.264 + AAC)."""
-        self._check_free()
         out = Path(path) if path else self._new_path("video", ".mp4")
         out.parent.mkdir(parents=True, exist_ok=True)
-        args, has_audio = self._record_args(out, audio, seconds, None)
+        port = self._shared_port()
+        if port:
+            args, has_audio = self._shared_record_args(port, out, seconds, audio)
+        else:
+            self._check_free()
+            args, has_audio = self._record_args(out, audio, seconds, None)
         with self._lock:
             r = _run(args, timeout=seconds + 30)
         if not out.exists() or out.stat().st_size == 0:
@@ -286,16 +440,18 @@ class CaptureCard:
 
     def start_recording(self, path: str | Path | None = None, *, audio: bool = True, max_seconds: float = 600) -> dict:
         """Start recording in the background (stopped by stop_recording or after max_seconds)."""
-        self._check_free()
+        if self.recording and self.recording.running:
+            raise CaptureBusy("this session is already recording: stop it first (ps4_capture_record stop)")
         out = Path(path) if path else self._new_path("video", ".mp4")
         out.parent.mkdir(parents=True, exist_ok=True)
         latest = out.with_suffix(".latest.jpg")
-        args, has_audio = self._record_args(out, audio, max_seconds, latest)
-        proc = subprocess.Popen(
-            [ffmpeg_exe(), "-hide_banner", "-loglevel", "error", *args],
-            stdin=subprocess.PIPE, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE,
-            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
-        )
+        port = self._shared_port()
+        if port:
+            args, has_audio = self._shared_record_args(port, out, max_seconds, audio)
+        else:
+            self._check_free()
+            args, has_audio = self._record_args(out, audio, max_seconds, latest)
+        proc = _popen(["-loglevel", "error", *args], stdin=subprocess.PIPE, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE)
         rec = Recording(out, time.time(), max_seconds, has_audio, proc, latest)
         threading.Thread(target=lambda: rec.stderr.append(proc.stderr.read()), daemon=True).start()
         time.sleep(1.5)  # opening the card: report a busy/missing device right away
@@ -335,11 +491,24 @@ class CaptureCard:
     def status(self) -> dict:
         rec = self.recording
         if rec is None:
-            return {"recording": False}
-        return {"recording": rec.running, "path": str(rec.path), "elapsed_s": round(rec.elapsed, 1), "max_seconds": rec.max_seconds}
+            out: dict = {"recording": False}
+        else:
+            out = {"recording": rec.running, "path": str(rec.path), "elapsed_s": round(rec.elapsed, 1), "max_seconds": rec.max_seconds}
+        if self.shared:
+            h = broker.health(self.port)
+            out["shared_stream"] = (
+                {"url": broker.stream_url(self.port, h), "viewer_page": broker.base_url(self.port) + "/", "encoder": h.get("encoder"),
+                 "viewers": h.get("ts_clients"), "idle_timeout_s": h.get("idle_timeout_s")}
+                if h else "not running (starts with the next capture, or `ps4 capture serve`)"
+            )
+            if self.broker_error:
+                out["shared_stream_error"] = self.broker_error + " (captures open the card directly)"
+        return out
 
 
+# ---------------------------------------------------------------------------
 # Previews for Claude: a single labelled contact sheet instead of many images
+# ---------------------------------------------------------------------------
 def media_duration(path: str | Path) -> float | None:
     r = _run(["-i", str(path)], timeout=20)
     m = re.search(r"Duration: (\d+):(\d+):(\d+(?:\.\d+)?)", r.stderr.decode("utf-8", "replace"))

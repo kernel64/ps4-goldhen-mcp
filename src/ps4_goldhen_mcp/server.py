@@ -541,7 +541,8 @@ def _sheet(frames: list, labels: list[str], thumb_width: int) -> Image:
 def ps4_capture_photo(save_path: str | None = None, max_width: int = 1280):
     """Photo of the console's HDMI output through the USB capture card: exactly what the TV shows.
     Saves a full-size PNG (save_path, or PS4_CAPTURE_DIR) and returns it scaled to max_width.
-    The card is exclusive: it fails if OBS or another session (Xbox server included) has it open."""
+    The card is shared through a local stream by every session, the Xbox 360 server and the user's
+    OBS/VLC, so captures work at the same time and a photo is the newest frame (instant)."""
     shot = card.photo(_local(save_path) if save_path else None)
     jpg, size = capture_mod.preview_jpeg(shot["path"], max_width)
     return [Image(data=jpg, format="jpeg"), _capture_meta({**shot, "size": f"{size[0]}x{size[1]}"})]
@@ -583,7 +584,8 @@ def ps4_capture_record(action: Literal["start", "stop", "status"], save_path: st
                        max_seconds: float = 600, preview_frames: int = 6):
     """Background HDMI recording: start, do anything (launch, logs...), then stop, which returns the
     MP4 path and a contact sheet. Ends by itself after max_seconds (max 3600). While it runs,
-    ps4_capture_photo returns its latest frame. status also lists the capture devices."""
+    photos, bursts and clips (yours or other sessions') keep working: everything reads the shared
+    stream. status shows the devices and the stream URL the user can open in OBS / VLC."""
     if action == "start":
         return card.start_recording(_local(save_path) if save_path else None, audio=audio, max_seconds=max(5.0, min(max_seconds, 3600.0)))
     if action == "stop":
